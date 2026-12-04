@@ -877,6 +877,14 @@ export function Reader({ book, settings, onSettings, onClose, onProgress, onEpub
         box-shadow:none!important;
       }
       @media (max-width:820px){
+        .reader-shell{grid-template-rows:auto minmax(0,1fr) auto!important}
+        .reader-bottombar{gap:4px;min-height:44px;padding-top:6px;padding-bottom:max(6px,env(safe-area-inset-bottom));}
+        .reader-bottombar>div{flex:1;min-width:0;width:auto;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;align-items:center}
+        .reader-bottombar .reader-position-label{display:block!important;grid-column:1/-1;white-space:normal;overflow-wrap:anywhere;text-align:center;font-size:12px;line-height:1.35}
+        .reader-bottombar .reader-seek-wrap{margin-top:0}
+        .reader-bottombar .reader-seek-thumb{display:block!important}
+        .reader-bottombar>b,.reader-bottombar>div>b{justify-self:end}
+        .reader-bottombar>[data-slot=button]{flex-shrink:0}
         .reader-stage{position:relative!important}
         .mobile-page-zone{
           display:block!important;
@@ -927,6 +935,6 @@ export function Reader({ book, settings, onSettings, onClose, onProgress, onEpub
       />
     </section>
 
-    <footer className="reader-bottombar"><Button variant="ghost" size="icon-lg" aria-label="Предыдущая страница" onClick={()=>turn('prev')}><ChevronLeft/></Button><div><span>{visual.total>0?`${visual.label} ${visual.current} из ${visual.total}`:visual.label}{book.format==='epub'&&chapterInfo?.title?` · ${chapterInfo.title}${chapterInfo.remaining===0?' · конец главы':chapterInfo.remaining!==null?` · ещё ${chapterInfo.remaining} стр.`:''}`:''}</span>{book.format==='epub'?<div className="reader-seek-wrap"><div className="reader-seek-track" role="slider" tabIndex={0} aria-label="Переход по книге" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(seekValue)} onPointerDown={handleSeekPointerDown} onPointerMove={handleSeekPointerMove} onPointerUp={handleSeekPointerUp} onPointerCancel={()=>{setSeeking(false);setSeekValue(progress)}} onKeyDown={handleSeekKeyDown}><div className="reader-seek-rail"><div className="reader-seek-fill" style={{width:`${seekValue}%`}}/></div><span className="reader-seek-thumb" style={{left:`${seekValue}%`}}/></div></div>:<Progress value={progress} aria-label={`Прочитано ${progress}%`}/>}<b>{Math.round(book.format==='epub'&&seeking?seekValue:progress)}%</b></div><Button variant="ghost" size="icon-lg" aria-label="Следующая страница" onClick={()=>turn('next')}><ChevronRight/></Button></footer>
+    <footer className="reader-bottombar"><Button variant="ghost" size="icon-lg" aria-label="Предыдущая страница" onClick={()=>turn('prev')}><ChevronLeft/></Button><div><span className="reader-position-label">{visual.total>0?`${visual.label} ${visual.current} из ${visual.total}`:visual.label}{book.format==='epub'&&chapterInfo?.title?` · ${chapterInfo.title}${chapterInfo.remaining===0?' · конец главы':chapterInfo.remaining!==null?` · ещё ${chapterInfo.remaining} стр.`:''}`:''}</span>{book.format==='epub'?<div className="reader-seek-wrap"><div className="reader-seek-track" role="slider" tabIndex={0} aria-label="Переход по книге" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(seekValue)} onPointerDown={handleSeekPointerDown} onPointerMove={handleSeekPointerMove} onPointerUp={handleSeekPointerUp} onPointerCancel={()=>{setSeeking(false);setSeekValue(progress)}} onKeyDown={handleSeekKeyDown}><div className="reader-seek-rail"><div className="reader-seek-fill" style={{width:`${seekValue}%`}}/></div><span className="reader-seek-thumb" style={{left:`${seekValue}%`}}/></div></div>:<Progress value={progress} aria-label={`Прочитано ${progress}%`}/>}<b>{Math.round(book.format==='epub'&&seeking?seekValue:progress)}%</b></div><Button variant="ghost" size="icon-lg" aria-label="Следующая страница" onClick={()=>turn('next')}><ChevronRight/></Button></footer>
   </main>;
 }
