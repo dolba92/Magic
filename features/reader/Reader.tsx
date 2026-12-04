@@ -387,7 +387,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
   const rebuildMapRef=useRef<(()=>void)|null>(null); const bytesRef=useRef<ArrayBuffer|null>(null);
 
   useEffect(() => {
-    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve();
+    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null;
     setReady(false);setOpenError('');bytesRef.current=null;
     (async () => {
       if (!host.current) return;
@@ -490,6 +490,11 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         progressRef.current({ kind:'epub', cfi:location.start.cfi }, progress);
       };
       const scheduleMap=()=>{
+        const mapHost=host.current;
+        if(!active||!mapHost||!mapHost.clientWidth||!mapHost.clientHeight)return;
+        const requestedKey=epubLayoutKey(settingsRef.current,mapHost.clientWidth,mapHost.clientHeight);
+        if(scheduledMapKey===requestedKey||pageMapRef.current?.key===requestedKey)return;
+        scheduledMapKey=requestedKey;
         clearTimeout(mapTimer); const version=++mapVersionRef.current; pageMapRef.current=null;
         visualRef.current({current:0,total:0,label:'Пересчитываем страницы…'});
         mapTimer=window.setTimeout(()=>void (async()=>{
@@ -540,7 +545,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
             if(active&&version===mapVersionRef.current&&key===epubLayoutKey(settingsRef.current,currentHost.clientWidth,currentHost.clientHeight)){
               pageMapRef.current={key,counts,chapters};report(rendition.currentLocation());
             }
-          }catch(error){if(active&&version===mapVersionRef.current)console.error('EPUB pagination map:',error)}finally{measureRendition?.destroy();measureBook?.destroy();measureHost.remove()}
+          }catch(error){if(active&&version===mapVersionRef.current)console.error('EPUB pagination map:',error)}finally{if(version===mapVersionRef.current)scheduledMapKey=null;measureRendition?.destroy();measureBook?.destroy();measureHost.remove()}
         })(),180);
       };
       rebuildMapRef.current=scheduleMap;
@@ -587,10 +592,14 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
       if(!active)return;
       setReady(true);
       scheduleMap();
+      let lastWidth=host.current.clientWidth; let lastHeight=host.current.clientHeight;
       observer = new ResizeObserver(() => {
         cancelAnimationFrame(resizeFrame);
         resizeFrame = requestAnimationFrame(() => {
           if (!host.current || !renditionRef.current) return;
+          const width=host.current.clientWidth; const height=host.current.clientHeight;
+          if(!width||!height||(width===lastWidth&&height===lastHeight))return;
+          lastWidth=width;lastHeight=height;
           const cfi = renditionRef.current.location?.start?.cfi;
           renditionRef.current.spread(epubSpread(settingsRef.current,host.current.clientWidth));
           renditionRef.current.resize(host.current.clientWidth, host.current.clientHeight, cfi);
@@ -877,10 +886,10 @@ export function Reader({ book, settings, onSettings, onClose, onProgress, onEpub
         box-shadow:none!important;
       }
       @media (max-width:820px){
-        .reader-shell{grid-template-rows:auto minmax(0,1fr) auto!important}
-        .reader-bottombar{gap:4px;min-height:44px;padding-top:6px;padding-bottom:max(6px,env(safe-area-inset-bottom));}
+        .reader-shell{grid-template-rows:46px minmax(0,1fr) calc(66px + env(safe-area-inset-bottom, 0px))!important}
+        .reader-bottombar{box-sizing:border-box;gap:4px;min-height:0;height:100%;overflow:hidden;padding-top:4px;padding-bottom:calc(4px + env(safe-area-inset-bottom, 0px));}
         .reader-bottombar>div{flex:1;min-width:0;width:auto;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;align-items:center}
-        .reader-bottombar .reader-position-label{display:block!important;grid-column:1/-1;white-space:normal;overflow-wrap:anywhere;text-align:center;font-size:12px;line-height:1.35}
+        .reader-bottombar .reader-position-label{display:block!important;grid-column:1/-1;white-space:normal;overflow-wrap:anywhere;text-align:center;font-size:12px;line-height:15px;height:30px;min-height:30px;max-height:30px;overflow:hidden;align-content:center}
         .reader-bottombar .reader-seek-wrap{margin-top:0}
         .reader-bottombar .reader-seek-thumb{display:block!important}
         .reader-bottombar>b,.reader-bottombar>div>b{justify-self:end}
