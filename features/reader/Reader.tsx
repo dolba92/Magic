@@ -383,7 +383,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
   settingsRef.current = settings; progressRef.current = onProgress; visualRef.current = onVisual; cacheRef.current = onEpubLocations;
   const [ready,setReady]=useState(false); const [openError,setOpenError]=useState(''); const [retryKey,setRetryKey]=useState(0);
   const [zoomImage,setZoomImage]=useState<{src:string;alt:string}|null>(null);const zoomOpenRef=useRef(false);
-  const pageMapRef=useRef<{key:string;counts:number[];chapters:Array<{page:number;label:string}>}|null>(null); const mapVersionRef=useRef(0);
+  const pageMapRef=useRef<{key:string;counts:number[];liveCounts:Record<number,number>;chapters:Array<{spine:number;local:number;label:string}>}|null>(null); const mapVersionRef=useRef(0);
   const rebuildMapRef=useRef<(()=>void)|null>(null); const bytesRef=useRef<ArrayBuffer|null>(null);
 
   useEffect(() => {
@@ -479,11 +479,28 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
           return;
         }
         const localPage=Math.max(1,Math.floor(((Number(location.start.displayed?.page)||1)-1)/columns)+1);
-        const total=Math.max(1,map.counts.reduce((sum,value)=>sum+value,0));
-        const current=Math.max(1,Math.min(total,map.counts.slice(0,spinePosition).reduce((sum,value)=>sum+value,0)+localPage));
-        const currentChapter=[...map.chapters].reverse().find((chapter)=>chapter.page<=current)||null;
-        const nextChapter=map.chapters.find((chapter)=>chapter.page>current)||null;
-        const chapterRemaining=currentChapter?Math.max(0,(nextChapter?.page??(total+1))-current-1):null;
+        // The visible rendition is authoritative for the section currently open.
+        // Keep chapter boundaries relative to their spine item, not stale global pages.
+        const rawTotal=Number(location.start.displayed?.total);
+        const measuredTotal=map.counts[spinePosition];
+        const liveTotal=Number.isFinite(rawTotal)&&rawTotal>0?Math.max(localPage,Math.ceil(rawTotal/columns)):Math.max(localPage,measuredTotal);
+        map.liveCounts[spinePosition]=liveTotal;
+        const counts=map.counts.map((count,index)=>map.liveCounts[index]??count);
+        const total=Math.max(1,counts.reduce((sum,value)=>sum+value,0));
+        const prefix=(index:number)=>counts.slice(0,index).reduce((sum,value)=>sum+value,0);
+        const current=prefix(spinePosition)+localPage;
+        const boundaries=map.chapters.map(chapter=>{
+          const oldCount=map.counts[chapter.spine];
+          const newCount=counts[chapter.spine];
+          const local=chapter.local===1?1:Math.min(newCount,Math.max(1,1+Math.round((chapter.local-1)*newCount/Math.max(1,oldCount))));
+          return {...chapter,page:prefix(chapter.spine)+local};
+        });
+        const currentChapter=[...boundaries].reverse().find(chapter=>chapter.page<=current)||null;
+        const nextChapter=boundaries.find(chapter=>chapter.page>current)||null;
+        // An internal anchor measured with a different layout is not an exact boundary.
+        // Do not announce a false end of chapter in that case.
+        const uncertain=(liveTotal!==measuredTotal&&map.chapters.some(chapter=>chapter.spine===spinePosition&&chapter.local>1))||Boolean(nextChapter&&nextChapter.local>1&&counts[nextChapter.spine]!==map.counts[nextChapter.spine]);
+        const chapterRemaining=currentChapter&&!uncertain?Math.max(0,(nextChapter?.page??(total+1))-current-1):null;
         onChapterInfo(currentChapter?{title:currentChapter.label,remaining:chapterRemaining}:null);
         const progress=Math.max(0,Math.min(100,Math.round(current/total*100)));
         visualRef.current({current,total,label:'Страница'});
@@ -523,7 +540,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
             const tocTargets=flattenToc(sourceToc||[])
               .map(({item})=>({target:item.href||item.sectionId||'',label:(item.label||'').trim()}))
               .filter(({target,label})=>Boolean(target&&label));
-            const chapterPages=new Map<number,string>();
+            const chapterPages=new Map<string,{spine:number;local:number;label:string}>();
             const measuredColumns=epubColumnCount(measuredSettings,width);
             for(const {target,label} of tocTargets){
               if(!active||version!==mapVersionRef.current)return;
@@ -535,15 +552,15 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
                 if(tocSpinePosition<0)continue;
                 const tocLocalPage=Math.max(1,Math.floor(((Number(tocLocation?.start?.displayed?.page)||1)-1)/measuredColumns)+1);
                 const globalPage=counts.slice(0,tocSpinePosition).reduce((sum,value)=>sum+value,0)+tocLocalPage;
-                if(Number.isFinite(globalPage)&&globalPage>=1)chapterPages.set(globalPage,label);
+                if(Number.isFinite(globalPage)&&globalPage>=1)chapterPages.set(`${tocSpinePosition}:${tocLocalPage}`,{spine:tocSpinePosition,local:tocLocalPage,label});
               }catch(error){
                 console.warn('EPUB TOC boundary:',target,error);
               }
             }
-            const chapters=[...chapterPages.entries()].map(([page,label])=>({page,label})).sort((a,b)=>a.page-b.page);
+            const chapters=[...chapterPages.values()].sort((a,b)=>a.spine-b.spine||a.local-b.local);
 
             if(active&&version===mapVersionRef.current&&key===epubLayoutKey(settingsRef.current,currentHost.clientWidth,currentHost.clientHeight)){
-              pageMapRef.current={key,counts,chapters};report(rendition.currentLocation());
+              pageMapRef.current={key,counts,liveCounts:{},chapters};report(rendition.currentLocation());
             }
           }catch(error){if(active&&version===mapVersionRef.current)console.error('EPUB pagination map:',error)}finally{if(version===mapVersionRef.current)scheduledMapKey=null;measureRendition?.destroy();measureBook?.destroy();measureHost.remove()}
         })(),180);
