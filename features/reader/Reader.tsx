@@ -377,7 +377,7 @@ function ImageZoomOverlay({image,onClose}:{image:{src:string;alt:string};onClose
   </div>;
 }
 
-function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEpubLocations, navigationRef, seekRef }: { book: BookRecord; settings: ReaderSettings; onProgress: Props['onProgress']; onVisual:(value:{current:number;total:number;label:string})=>void; onChapterInfo:(value:{title:string;remaining:number|null}|null)=>void; onEpubLocations:Props['onEpubLocations']; navigationRef: React.MutableRefObject<{ next:()=>void; prev:()=>void; display:(target:string)=>void } | null>; seekRef:React.MutableRefObject<((progress:number)=>void)|null> }) {
+function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEpubLocations, navigationRef, seekRef, flushRef }: { book: BookRecord; settings: ReaderSettings; onProgress: Props['onProgress']; onVisual:(value:{current:number;total:number;label:string})=>void; onChapterInfo:(value:{title:string;remaining:number|null}|null)=>void; onEpubLocations:Props['onEpubLocations']; navigationRef: React.MutableRefObject<{ next:()=>void; prev:()=>void; display:(target:string)=>void } | null>; seekRef:React.MutableRefObject<((progress:number)=>void)|null>; flushRef:React.MutableRefObject<(()=>Promise<void>)|null> }) {
   const host = useRef<HTMLDivElement>(null); const bookRef = useRef<any>(null); const renditionRef = useRef<any>(null);
   const settingsRef = useRef(settings); const progressRef = useRef(onProgress); const visualRef = useRef(onVisual); const cacheRef = useRef(onEpubLocations);
   settingsRef.current = settings; progressRef.current = onProgress; visualRef.current = onVisual; cacheRef.current = onEpubLocations;
@@ -387,7 +387,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
   const rebuildMapRef=useRef<(()=>void)|null>(null); const bytesRef=useRef<ArrayBuffer|null>(null);
 
   useEffect(() => {
-    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null; let initialDisplayComplete=false; let userNavigated=false; let lastConfirmedCfi:string|undefined;
+    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null; let initialDisplayComplete=false; let userNavigated=false; let lastConfirmedCfi:string|undefined; let closing=false; let explicitNavigation=false; let lastProgress=book.progress||0;
     setReady(false);setOpenError('');bytesRef.current=null;
     (async () => {
       if (!host.current) return;
@@ -446,10 +446,12 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         await prepareEpubContent(contents,settingsRef.current);
         wireImages(contents);
         contents?.document?.addEventListener('click',(event:MouseEvent)=>{
-          if(initialDisplayComplete&&(event.target as Element|null)?.closest?.('a[href]'))userNavigated=true;
+          if(initialDisplayComplete&&(event.target as Element|null)?.closest?.('a[href]')){userNavigated=true;window.setTimeout(()=>{userNavigated=false},1500);}
         },true);
       });
-      const enqueue=(action:()=>Promise<unknown>)=>{navigationQueue=navigationQueue.then(async()=>{if(!active||!initialDisplayComplete)return;userNavigated=true;await action();}).catch((error)=>console.error('EPUB navigation:',error));};
+      const settle=()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+      const enqueue=(action:()=>Promise<unknown>)=>{if(closing)return;navigationQueue=navigationQueue.then(async()=>{if(!active||!initialDisplayComplete)return;userNavigated=true;explicitNavigation=true;try{await action();await settle();const location=await Promise.resolve(rendition.currentLocation());if(active)report(location,true);}finally{userNavigated=false;explicitNavigation=false}}).catch((error)=>console.error('EPUB navigation:',error));};
+      flushRef.current=async()=>{closing=true;await navigationQueue;if(lastConfirmedCfi)progressRef.current({kind:'epub',cfi:lastConfirmedCfi},lastProgress);};
       navigationRef.current = { next:()=>enqueue(()=>rendition.next()), prev:()=>enqueue(()=>rendition.prev()), display:(target)=>enqueue(()=>rendition.display(target)) };
       seekRef.current=(percent)=>{
         const target=Math.max(0,Math.min(100,percent))/100;
@@ -480,7 +482,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         if(!map||map.key!==key||spinePosition<0){
           onChapterInfo(null);
           visualRef.current({current:0,total:0,label:'Пересчитываем страницы…'});
-          if(canSave)progressRef.current({kind:'epub',cfi:location.start.cfi},sourceProgress||0);
+          if(canSave)progressRef.current({kind:'epub',cfi:location.start.cfi},lastProgress);
           return;
         }
         const localPage=Math.max(1,Math.floor(((Number(location.start.displayed?.page)||1)-1)/columns)+1);
@@ -509,7 +511,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         onChapterInfo(currentChapter?{title:currentChapter.label,remaining:chapterRemaining}:null);
         const progress=Math.max(0,Math.min(100,Math.round(current/total*100)));
         visualRef.current({current,total,label:'Страница'});
-        if(canSave||(!savePosition&&lastConfirmedCfi===location.start.cfi))progressRef.current({ kind:'epub', cfi:location.start.cfi }, progress);
+        if(canSave||(!savePosition&&lastConfirmedCfi===location.start.cfi)){lastProgress=progress;progressRef.current({ kind:'epub', cfi:location.start.cfi }, progress);}
       };
       const scheduleMap=()=>{
         const mapHost=host.current;
@@ -571,14 +573,12 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         })(),180);
       };
       rebuildMapRef.current=scheduleMap;
-      rendition.on('relocated', (location:any)=>report(location,true));
+      rendition.on('relocated', (location:any)=>report(location,!explicitNavigation));
       rendition.on('rendered', () => window.setTimeout(() => {
         if (!active) return;
         const renderedContents = rendition.getContents() as any;
         for (const contents of Array.isArray(renderedContents) ? renderedContents : [renderedContents]) {
           if(contents){
-            applyEpubContent(contents,settingsRef.current);
-            void prepareEpubContent(contents,settingsRef.current);
             wireImages(contents);
           }
         }
@@ -612,6 +612,15 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
       const currentContents=(Array.isArray(displayedContents)?displayedContents:[displayedContents]).filter(Boolean);
       await Promise.all(currentContents.map((contents:any)=>prepareEpubContent(contents,settingsRef.current)));
       if(!active)return;
+      // Re-anchor after the actual iframe font and final layout are available.
+      await settle();
+      if(savedCfi&&retryKey===0){
+        await withTimeout(Promise.resolve(rendition.display(savedCfi)),8000,'EPUB settled saved position');
+        await settle();
+      }
+      if(!active)return;
+      lastConfirmedCfi=savedCfi&&retryKey===0?savedCfi:undefined;
+      lastProgress=sourceProgress||0;
       initialDisplayComplete=true;
       setReady(true);
       scheduleMap();
@@ -623,7 +632,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
           const width=host.current.clientWidth; const height=host.current.clientHeight;
           if(!width||!height||(width===lastWidth&&height===lastHeight))return;
           lastWidth=width;lastHeight=height;
-          const cfi = renditionRef.current.location?.start?.cfi;
+          const cfi = lastConfirmedCfi||renditionRef.current.location?.start?.cfi;
           renditionRef.current.spread(epubSpread(settingsRef.current,host.current.clientWidth));
           renditionRef.current.resize(host.current.clientWidth, host.current.clientHeight, cfi);
           rebuildMapRef.current?.();
@@ -650,11 +659,14 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
     });
     return () => {
       active = false; clearTimeout(generationTimer);clearTimeout(mapTimer);mapVersionRef.current++;rebuildMapRef.current=null;if (idleId && 'cancelIdleCallback' in window) window.cancelIdleCallback(idleId);
-      cancelAnimationFrame(resizeFrame); observer?.disconnect(); navigationRef.current = null; seekRef.current=null; renditionRef.current?.destroy(); bookRef.current?.destroy();
+      cancelAnimationFrame(resizeFrame); observer?.disconnect(); navigationRef.current = null; seekRef.current=null; flushRef.current=null; renditionRef.current?.destroy(); bookRef.current?.destroy();
     };
   }, [book.id,retryKey]);
 
+  const appliedSettingsRef=useRef(settings);
   useEffect(() => {
+    if(appliedSettingsRef.current===settings)return;
+    appliedSettingsRef.current=settings;
     const rendition = renditionRef.current; if (!rendition || !host.current) return;
     const timer = window.setTimeout(() => {
       const currentHost=host.current; if(!currentHost)return;
@@ -746,6 +758,9 @@ export function Reader({ book, settings, onSettings, onClose, onProgress, onEpub
   const [seeking,setSeeking]=useState(false);
   const navigationRef=useRef<{next:()=>void;prev:()=>void;display:(target:string)=>void}|null>(null);
   const seekRef=useRef<((progress:number)=>void)|null>(null);
+  const flushRef=useRef<(()=>Promise<void>)|null>(null);
+  const leavingRef=useRef(false);
+  const leaveReader=async()=>{if(leavingRef.current)return;leavingRef.current=true;try{await flushRef.current?.();onClose()}catch(error){console.error('Reader position flush:',error)}finally{leavingRef.current=false}};
   const mobileGestureStart=useRef<{x:number;y:number}|null>(null);
   const suppressTapUntil=useRef(0);
   const progress=book.progress||0;
@@ -938,7 +953,7 @@ export function Reader({ book, settings, onSettings, onClose, onProgress, onEpub
       }
     `}</style>
 
-    <header className="reader-topbar"><Button variant="ghost" size="icon-lg" aria-label="Назад в библиотеку" onClick={onClose}><ArrowLeft/></Button><div className="reader-title"><strong>{book.title}</strong><span>{book.authors.join(', ')}</span></div><div className="reader-actions">
+    <header className="reader-topbar"><Button variant="ghost" size="icon-lg" aria-label="Назад в библиотеку" onClick={()=>void leaveReader()}><ArrowLeft/></Button><div className="reader-title"><strong>{book.title}</strong><span>{book.authors.join(', ')}</span></div><div className="reader-actions">
       <Sheet><SheetTrigger render={<Button variant="ghost" size="icon-lg" aria-label="Содержание"/>}><ListTree/></SheetTrigger><SheetContent side="left" className="reader-sheet"><SheetHeader><SheetTitle>Содержание</SheetTitle><SheetDescription>Переход к разделам книги</SheetDescription></SheetHeader><div className="toc-list">{flattenToc(book.toc||[]).map(({item,depth},index)=><button key={`${item.label}-${index}`} style={{paddingLeft:18+depth*18}} onClick={()=>navigationRef.current?.display(item.href||item.sectionId||'')}>{item.label}</button>)}</div></SheetContent></Sheet>
       <Sheet><SheetTrigger render={<Button variant="ghost" size="icon-lg" aria-label="Настройки чтения"/>}><Settings2/></SheetTrigger><SheetContent side="right" className="reader-sheet"><SheetHeader><SheetTitle>Настройки чтения</SheetTitle><SheetDescription>Изменения применяются сразу и сохраняются</SheetDescription></SheetHeader><ReaderSettingsPanel value={settings} onChange={onSettings}/></SheetContent></Sheet>
       <Button variant="ghost" size="icon-lg" aria-label="Полный экран" onClick={()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()}><Expand/></Button>
@@ -946,7 +961,7 @@ export function Reader({ book, settings, onSettings, onClose, onProgress, onEpub
 
     <section className="reader-stage">
       <button className="turn-zone left" tabIndex={-1} aria-label="Предыдущая страница" onMouseDown={(event)=>event.preventDefault()} onClick={()=>turn('prev')}/>
-      <div className="reader-page" style={{width:pageWidth}}>{book.format==='epub'?<EpubSurface book={book} settings={settings} onProgress={onProgress} onVisual={setVisual} onChapterInfo={setChapterInfo} onEpubLocations={onEpubLocations} navigationRef={navigationRef} seekRef={seekRef}/>:<Fb2SurfaceStable book={book} settings={settings} onProgress={onProgress} onVisual={setVisual} navigationRef={navigationRef}/>}</div>
+      <div className="reader-page" style={{width:pageWidth}}>{book.format==='epub'?<EpubSurface book={book} settings={settings} onProgress={onProgress} onVisual={setVisual} onChapterInfo={setChapterInfo} onEpubLocations={onEpubLocations} navigationRef={navigationRef} seekRef={seekRef} flushRef={flushRef}/>:<Fb2SurfaceStable book={book} settings={settings} onProgress={onProgress} onVisual={setVisual} navigationRef={navigationRef}/>}</div>
       <button className="turn-zone right" tabIndex={-1} aria-label="Следующая страница" onMouseDown={(event)=>event.preventDefault()} onClick={()=>turn('next')}/>
 
       <button
