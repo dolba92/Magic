@@ -68,9 +68,18 @@ export function MagicApp() {
     for(const file of supported){try{announce(`Сохраняем книгу «${file.name}»…`);const incoming=await importBook(file);const existing=await db.books.where('hash').equals(incoming.hash).first();if(existing){setDuplicate({existing,incoming});continue}await db.books.put(incoming)}catch(error){console.error(error);announce(error instanceof Error?error.message:'Не удалось сохранить книгу')}}
     await refresh();announce(supported.length===1?'Книга добавлена':'Книги добавлены');
   };
-  const openBook=async(book:BookRecord)=>{const prepared=await upgradeLegacyFb2(book);const updated={...prepared,lastOpened:Date.now(),updatedAt:Date.now()};await db.books.put(updated);readerBookRef.current=updated;setReaderBook(updated);void refresh()};
-  const updateProgress=async(bookId:string,location:BookRecord['location'],progress:number)=>{const current=readerBookRef.current;if(!current||current.id!==bookId||!location)return;const updated={...current,location,progress,lastOpened:Date.now(),updatedAt:Date.now()};readerBookRef.current=updated;setReaderBook(updated);await db.books.put(updated)};
-  const cacheEpubLocations=async(bookId:string,locations:string)=>{const current=readerBookRef.current;if(!current||current.id!==bookId||current.epubLocations===locations)return;const updated={...current,epubLocations:locations,updatedAt:Date.now()};readerBookRef.current=updated;setReaderBook(updated);await db.books.put(updated)};
+  const progressWriteRef=useRef<Promise<unknown>>(Promise.resolve());
+  const closingRef=useRef(false);
+  const queueBookWrite=(bookId:string,patch:Partial<BookRecord>)=>{
+    const pending=progressWriteRef.current.catch(()=>{}).then(()=>db.books.update(bookId,patch));
+    progressWriteRef.current=pending;
+    void pending.catch(error=>console.error('Book progress save:',error));
+    return pending;
+  };
+  const openBook=async(book:BookRecord)=>{if(closingRef.current)return;await progressWriteRef.current.catch(()=>{});const fresh=await db.books.get(book.id)||book;const prepared=await upgradeLegacyFb2(fresh);const updated={...prepared,lastOpened:Date.now(),updatedAt:Date.now()};await db.books.put(updated);readerBookRef.current=updated;setReaderBook(updated);void refresh()};
+  const closeReader=async()=>{if(closingRef.current)return;closingRef.current=true;try{await progressWriteRef.current.catch(()=>{});const current=readerBookRef.current;if(current){await db.books.update(current.id,{location:current.location,progress:current.progress,lastOpened:current.lastOpened,updatedAt:current.updatedAt});}await refresh();readerBookRef.current=null;setReaderBook(null)}catch(error){console.error('Book progress save:',error);announce('Не удалось сохранить позицию чтения. Попробуйте ещё раз.')}finally{closingRef.current=false}};
+  const updateProgress=async(bookId:string,location:BookRecord['location'],progress:number)=>{const current=readerBookRef.current;if(closingRef.current||!current||current.id!==bookId||!location)return;const updated={...current,location,progress,lastOpened:Date.now(),updatedAt:Date.now()};readerBookRef.current=updated;setReaderBook(updated);await queueBookWrite(bookId,{location,progress,lastOpened:updated.lastOpened,updatedAt:updated.updatedAt})};
+  const cacheEpubLocations=async(bookId:string,locations:string)=>{const current=readerBookRef.current;if(closingRef.current||!current||current.id!==bookId||current.epubLocations===locations)return;const updated={...current,epubLocations:locations,updatedAt:Date.now()};readerBookRef.current=updated;setReaderBook(updated);await queueBookWrite(bookId,{epubLocations:locations,updatedAt:updated.updatedAt})};
   const remove=async(book:BookRecord)=>{await db.books.delete(book.id);if(typeof window!=='undefined'){try{localStorage.removeItem(chapterStorageKey(book.id))}catch{}}setDeleteBook(null);await refresh();announce('Книга удалена')};
   const repairCover=async(book:BookRecord)=>{try{const cover=await recoverBookCover(book);const updated={...book,cover:cover&&cover!==book.cover?cover:undefined,updatedAt:Date.now()};await db.books.put(updated);setBooks((items)=>items.map((item)=>item.id===book.id?updated:item))}catch{const updated={...book,cover:undefined,updatedAt:Date.now()};await db.books.put(updated);setBooks((items)=>items.map((item)=>item.id===book.id?updated:item))}};
 
@@ -80,7 +89,7 @@ export function MagicApp() {
   },[books,query,prefs.sort]);
   const continueBook=useMemo(()=>books.filter((book)=>Boolean(book.lastOpened)).sort((a,b)=>(b.lastOpened||0)-(a.lastOpened||0))[0]||null,[books]);
 
-  if(readerBook)return <Reader book={readerBook} settings={readerSettings} onSettings={changeReaderSettings} onClose={()=>{readerBookRef.current=null;setReaderBook(null);void refresh()}} onProgress={(location,progress)=>updateProgress(readerBook.id,location,progress)} onEpubLocations={(locations)=>cacheEpubLocations(readerBook.id,locations)}/>;
+  if(readerBook)return <Reader book={readerBook} settings={readerSettings} onSettings={changeReaderSettings} onClose={()=>{void closeReader()}} onProgress={(location,progress)=>updateProgress(readerBook.id,location,progress)} onEpubLocations={(locations)=>cacheEpubLocations(readerBook.id,locations)}/>;
   return <main className={`magic-shell ${dragging?'is-dragging':''}`} onDragOver={(e)=>{e.preventDefault();setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={(e)=>{e.preventDefault();setDragging(false);void processFiles(Array.from(e.dataTransfer.files))}}>
     <style>{`
       .magic-sidebar .magic-logo{display:block;width:154px;height:154px;max-width:78%;object-fit:contain;margin:6px auto 18px;border-radius:28px}\n      @media (max-width:820px){.magic-sidebar .magic-logo{width:118px;height:118px}}\n
