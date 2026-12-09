@@ -14,7 +14,7 @@ import type { BookRecord, ReaderLocation, ReaderSettings, TocItem } from '@/type
 
 type Props = {
   book: BookRecord; settings: ReaderSettings; onSettings: (settings: ReaderSettings) => void;
-  onClose: () => void; onProgress: (location: ReaderLocation, progress: number) => void;
+  onClose: () => void; onProgress: (location: ReaderLocation, progress: number) => void | Promise<void>;
   onEpubLocations: (locations: string) => void;
 };
 
@@ -387,7 +387,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
   const rebuildMapRef=useRef<(()=>void)|null>(null); const bytesRef=useRef<ArrayBuffer|null>(null);
 
   useEffect(() => {
-    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null; let initialDisplayComplete=false; let userNavigated=false; let lastConfirmedCfi:string|undefined; let closing=false; let explicitNavigation=false; let lastProgress=book.progress||0;
+    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null; let initialDisplayComplete=false;  let lastConfirmedCfi:string|undefined; let closing=false;  let lastProgress=book.progress||0;
     setReady(false);setOpenError('');bytesRef.current=null;
     (async () => {
       if (!host.current) return;
@@ -445,13 +445,51 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
       rendition.hooks.content.register(async(contents:any) => {
         await prepareEpubContent(contents,settingsRef.current);
         wireImages(contents);
-        contents?.document?.addEventListener('click',(event:MouseEvent)=>{
-          if(initialDisplayComplete&&(event.target as Element|null)?.closest?.('a[href]')){userNavigated=true;window.setTimeout(()=>{userNavigated=false},1500);}
-        },true);
       });
       const settle=()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
-      const enqueue=(action:()=>Promise<unknown>)=>{if(closing)return;navigationQueue=navigationQueue.then(async()=>{if(!active||!initialDisplayComplete)return;userNavigated=true;explicitNavigation=true;try{await action();await settle();const location=await Promise.resolve(rendition.currentLocation());if(active)report(location,true);}finally{userNavigated=false;explicitNavigation=false}}).catch((error)=>console.error('EPUB navigation:',error));};
-      flushRef.current=async()=>{closing=true;await navigationQueue;if(lastConfirmedCfi)progressRef.current({kind:'epub',cfi:lastConfirmedCfi},lastProgress);};
+      // Save an interior text anchor, not the exact column edge: rounding a CFI
+      // at the edge can restore the preceding column on mobile WebKit.
+      const positionAnchor=(location:any):string|undefined=>{
+        const start=location?.start?.cfi;
+        if(!start)return undefined;
+        try{
+          const contentsList=rendition.getContents() as any;
+          for(const contents of Array.isArray(contentsList)?contentsList:[contentsList]){
+            if(!contents?.document||(typeof contents.sectionIndex==='number'&&contents.sectionIndex!==location.start.index))continue;
+            const range=contents.range(start);
+            const node=range?.startContainer;
+            if(node?.nodeType!==3)continue;
+            let limit=node.textContent?.length||0;
+            const end=location.end?.cfi;
+            if(end&&location.end.index===location.start.index){
+              const endRange=contents.range(end);
+              if(endRange?.startContainer===node)limit=Math.min(limit,endRange.startOffset);
+            }
+            const offset=Math.min(limit,range.startOffset+Math.floor(Math.min(24,Math.max(0,limit-range.startOffset))/2));
+            if(offset<=range.startOffset)continue;
+            const inside=contents.document.createRange();inside.setStart(node,offset);inside.collapse(true);
+            return contents.cfiFromRange(inside)||start;
+          }
+        }catch(error){console.warn('EPUB position anchor:',error)}
+        return start;
+      };
+      const readVisibleLocation=async()=>{
+        await settle();
+        const contentsList=rendition.getContents() as any;
+        await Promise.all((Array.isArray(contentsList)?contentsList:[contentsList]).filter(Boolean).map((contents:any)=>Promise.race([Promise.resolve(contents.document?.fonts?.ready),new Promise<void>(resolve=>window.setTimeout(resolve,1500))])));
+        await settle();
+        return await Promise.resolve(rendition.currentLocation());
+      };
+      const enqueue=(action:()=>Promise<unknown>)=>{
+        if(closing||!initialDisplayComplete)return;
+        navigationQueue=navigationQueue.then(async()=>{
+          if(!active)return;
+          await action();
+          const location=await readVisibleLocation();
+          if(active)report(location,true);
+        }).catch(error=>console.error('EPUB navigation:',error));
+      };
+      flushRef.current=async()=>{closing=true;await navigationQueue;if(lastConfirmedCfi)await progressRef.current({kind:'epub',cfi:lastConfirmedCfi},lastProgress);};
       navigationRef.current = { next:()=>enqueue(()=>rendition.next()), prev:()=>enqueue(()=>rendition.prev()), display:(target)=>enqueue(()=>rendition.display(target)) };
       seekRef.current=(percent)=>{
         const target=Math.max(0,Math.min(100,percent))/100;
@@ -472,8 +510,8 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
       const linearSpine = ((((instance.spine as any)?.spineItems) || []) as any[]).filter((item)=>item.linear!=='no');
       const report = (location:any, savePosition=false) => {
         if (!active||!location?.start?.cfi) return;
-        const canSave=savePosition&&initialDisplayComplete&&userNavigated;
-        if(canSave)lastConfirmedCfi=location.start.cfi;
+        const canSave=savePosition&&initialDisplayComplete;
+        if(canSave)lastConfirmedCfi=positionAnchor(location)||location.start.cfi;
         syncZoom();
         const currentHost=host.current; const map=pageMapRef.current;
         const columns=currentHost?epubColumnCount(settingsRef.current,currentHost.clientWidth):1;
@@ -482,7 +520,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         if(!map||map.key!==key||spinePosition<0){
           onChapterInfo(null);
           visualRef.current({current:0,total:0,label:'Пересчитываем страницы…'});
-          if(canSave)progressRef.current({kind:'epub',cfi:location.start.cfi},lastProgress);
+          if(canSave&&lastConfirmedCfi)void progressRef.current({kind:'epub',cfi:lastConfirmedCfi},lastProgress);
           return;
         }
         const localPage=Math.max(1,Math.floor(((Number(location.start.displayed?.page)||1)-1)/columns)+1);
@@ -511,7 +549,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         onChapterInfo(currentChapter?{title:currentChapter.label,remaining:chapterRemaining}:null);
         const progress=Math.max(0,Math.min(100,Math.round(current/total*100)));
         visualRef.current({current,total,label:'Страница'});
-        if(canSave||(!savePosition&&lastConfirmedCfi===location.start.cfi)){lastProgress=progress;progressRef.current({ kind:'epub', cfi:location.start.cfi }, progress);}
+        if(canSave&&lastConfirmedCfi){lastProgress=progress;void progressRef.current({kind:'epub',cfi:lastConfirmedCfi},progress);}
       };
       const scheduleMap=()=>{
         const mapHost=host.current;
@@ -573,7 +611,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         })(),180);
       };
       rebuildMapRef.current=scheduleMap;
-      rendition.on('relocated', (location:any)=>report(location,!explicitNavigation));
+      rendition.on('relocated', (location:any)=>report(location,false));
       rendition.on('rendered', () => window.setTimeout(() => {
         if (!active) return;
         const renderedContents = rendition.getContents() as any;
@@ -619,7 +657,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         await settle();
       }
       if(!active)return;
-      lastConfirmedCfi=savedCfi&&retryKey===0?savedCfi:undefined;
+      lastConfirmedCfi=savedCfi&&retryKey===0?savedCfi:positionAnchor(await readVisibleLocation());
       lastProgress=sourceProgress||0;
       initialDisplayComplete=true;
       setReady(true);
@@ -632,10 +670,15 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
           const width=host.current.clientWidth; const height=host.current.clientHeight;
           if(!width||!height||(width===lastWidth&&height===lastHeight))return;
           lastWidth=width;lastHeight=height;
-          const cfi = lastConfirmedCfi||renditionRef.current.location?.start?.cfi;
-          renditionRef.current.spread(epubSpread(settingsRef.current,host.current.clientWidth));
-          renditionRef.current.resize(host.current.clientWidth, host.current.clientHeight, cfi);
-          rebuildMapRef.current?.();
+          navigationQueue=navigationQueue.then(async()=>{
+            if(!active||closing||!host.current)return;
+            const cfi=lastConfirmedCfi||rendition.location?.start?.cfi;
+            rendition.spread(epubSpread(settingsRef.current,host.current.clientWidth));
+            rendition.resize(host.current.clientWidth,host.current.clientHeight,cfi);
+            await settle();
+            if(cfi&&active){await rendition.display(cfi);await settle();}
+            if(active)rebuildMapRef.current?.();
+          }).catch(error=>console.error('EPUB resize:',error));
         });
       });
       observer.observe(host.current);
