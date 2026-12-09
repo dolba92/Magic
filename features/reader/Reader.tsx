@@ -387,7 +387,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
   const rebuildMapRef=useRef<(()=>void)|null>(null); const bytesRef=useRef<ArrayBuffer|null>(null);
 
   useEffect(() => {
-    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null;
+    let active = true; let resizeFrame = 0; let generationTimer = 0; let idleId = 0; let mapTimer=0; let observer: ResizeObserver | undefined; let navigationQueue=Promise.resolve(); let scheduledMapKey:string|null=null; let initialDisplayComplete=false; let userNavigated=false; let lastConfirmedCfi:string|undefined;
     setReady(false);setOpenError('');bytesRef.current=null;
     (async () => {
       if (!host.current) return;
@@ -445,8 +445,11 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
       rendition.hooks.content.register(async(contents:any) => {
         await prepareEpubContent(contents,settingsRef.current);
         wireImages(contents);
+        contents?.document?.addEventListener('click',(event:MouseEvent)=>{
+          if(initialDisplayComplete&&(event.target as Element|null)?.closest?.('a[href]'))userNavigated=true;
+        },true);
       });
-      const enqueue=(action:()=>Promise<unknown>)=>{navigationQueue=navigationQueue.then(async()=>{await action()}).catch((error)=>console.error('EPUB navigation:',error));};
+      const enqueue=(action:()=>Promise<unknown>)=>{navigationQueue=navigationQueue.then(async()=>{if(!active||!initialDisplayComplete)return;userNavigated=true;await action();}).catch((error)=>console.error('EPUB navigation:',error));};
       navigationRef.current = { next:()=>enqueue(()=>rendition.next()), prev:()=>enqueue(()=>rendition.prev()), display:(target)=>enqueue(()=>rendition.display(target)) };
       seekRef.current=(percent)=>{
         const target=Math.max(0,Math.min(100,percent))/100;
@@ -465,8 +468,10 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         });
       };
       const linearSpine = ((((instance.spine as any)?.spineItems) || []) as any[]).filter((item)=>item.linear!=='no');
-      const report = (location:any) => {
-        if (!location?.start?.cfi) return;
+      const report = (location:any, savePosition=false) => {
+        if (!active||!location?.start?.cfi) return;
+        const canSave=savePosition&&initialDisplayComplete&&userNavigated;
+        if(canSave)lastConfirmedCfi=location.start.cfi;
         syncZoom();
         const currentHost=host.current; const map=pageMapRef.current;
         const columns=currentHost?epubColumnCount(settingsRef.current,currentHost.clientWidth):1;
@@ -475,7 +480,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         if(!map||map.key!==key||spinePosition<0){
           onChapterInfo(null);
           visualRef.current({current:0,total:0,label:'Пересчитываем страницы…'});
-          progressRef.current({kind:'epub',cfi:location.start.cfi},sourceProgress||0);
+          if(canSave)progressRef.current({kind:'epub',cfi:location.start.cfi},sourceProgress||0);
           return;
         }
         const localPage=Math.max(1,Math.floor(((Number(location.start.displayed?.page)||1)-1)/columns)+1);
@@ -504,7 +509,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         onChapterInfo(currentChapter?{title:currentChapter.label,remaining:chapterRemaining}:null);
         const progress=Math.max(0,Math.min(100,Math.round(current/total*100)));
         visualRef.current({current,total,label:'Страница'});
-        progressRef.current({ kind:'epub', cfi:location.start.cfi }, progress);
+        if(canSave||(!savePosition&&lastConfirmedCfi===location.start.cfi))progressRef.current({ kind:'epub', cfi:location.start.cfi }, progress);
       };
       const scheduleMap=()=>{
         const mapHost=host.current;
@@ -566,7 +571,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
         })(),180);
       };
       rebuildMapRef.current=scheduleMap;
-      rendition.on('relocated', report);
+      rendition.on('relocated', (location:any)=>report(location,true));
       rendition.on('rendered', () => window.setTimeout(() => {
         if (!active) return;
         const renderedContents = rendition.getContents() as any;
@@ -607,6 +612,7 @@ function EpubSurface({ book, settings, onProgress, onVisual, onChapterInfo, onEp
       const currentContents=(Array.isArray(displayedContents)?displayedContents:[displayedContents]).filter(Boolean);
       await Promise.all(currentContents.map((contents:any)=>prepareEpubContent(contents,settingsRef.current)));
       if(!active)return;
+      initialDisplayComplete=true;
       setReady(true);
       scheduleMap();
       let lastWidth=host.current.clientWidth; let lastHeight=host.current.clientHeight;
